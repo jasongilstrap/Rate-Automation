@@ -1,0 +1,15 @@
+Hotel,URL,Monthly,Source,Notes
+ESA Aurora North,https://www.extendedstayamerica.com/hotels/co/denver/aurora-north?siteId=9804,59.0,www.extendedstayamerica.com,fallback money scan (verify)
+ESA Aurora South,https://www.extendedstayamerica.com/hotels/co/denver/aurora-south?siteId=9623,51.0,www.extendedstayamerica.com,fallback money scan (verify)
+ESA Centennial,https://www.extendedstayamerica.com/hotels/co/denver/centennial?siteId=8106,59.0,www.extendedstayamerica.com,fallback money scan (verify)
+ESA Denver Park Meadows,https://www.extendedstayamerica.com/hotels/co/denver/park-meadows?siteId=7568,55.0,www.extendedstayamerica.com,fallback money scan (verify)
+ESA DTC South - Greenwood Village,https://www.extendedstayamerica.com/hotels/co/denver/tech-center-south-greenwood-village?siteId=9625,55.0,www.extendedstayamerica.com,fallback money scan (verify)
+ESA DTC South - Inverness,https://www.extendedstayamerica.com/hotels/co/denver/tech-center-south-inverness?siteId=9626,48.0,www.extendedstayamerica.com,fallback money scan (verify)
+InTown South Aurora,https://reservations.intownsuites.com/ibe/index.aspx?propertyID=14591,38.0,reservations.intownsuites.com,nightly phrase match
+La Quinta DTC,https://www.hotels.com/ho119281/la-quinta-inn-suites-by-wyndham-denver-tech-center-greenwood-village-united-states-of-america/,110.0,www.hotels.com,fallback money scan (verify)
+La Quinta Englewood,https://www.hotels.com/ho217032/la-quinta-by-wyndham-denver-englewood-tech-center-greenwood-village-united-states-of-america/,,www.hotels.com,rate not found
+Mainstay Suites DTC,https://www.hotels.com/ho115164/mainstay-suites-denver-tech-center-centennial-united-states-of-america/,,www.hotels.com,rate not found
+Motel 6 Greenwood Village,https://www.motel6.com/property/motel-greenwood-village-colorado-us-294305,51.0,www.motel6.com,fallback money scan (verify)
+Sleep Inn DTC,https://www.hotels.com/ho143122/sleep-inn-denver-tech-center-greenwood-village-united-states-of-america/,,www.hotels.com,rate not found
+Uptown Suites Centennial,https://reservations.uptownsuites.com/ibe/index.aspx?propertyID=15333,53.0,reservations.uptownsuites.com,nightly phrase match
+WoodSpring Suites Centennial,https://www.hotels.com/ho624074464/woodspring-suites-denver-centennial-centennial-united-states-of-america/,,www.hotels.com,rate not found | Hotel not found in template

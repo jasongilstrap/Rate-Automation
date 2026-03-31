@@ -1,0 +1,67 @@
+{
+  "extendedstayamerica.com": {
+    "cookie_accept": [
+      "button:has-text('Accept')",
+      "button:has-text('I Agree')"
+    ],
+    "open_dates": null,
+    "checkin": "input[placeholder*='Check in' i], input[name*='checkin' i], input[id*='check' i]",
+    "checkout": "input[placeholder*='Check out' i], input[name*='checkout' i], input[id*='check' i]",
+    "adults": null,
+    "search": "button:has-text('Search'), button:has-text('Check Rates'), button:has-text('Check rates')",
+    "rate": null
+  },
+  "choicehotels.com": {
+    "cookie_accept": ["button:has-text('Accept')"],
+    "open_dates": null,
+    "checkin": "input[name*='checkIn' i], input[placeholder*='Check in' i]",
+    "checkout": "input[name*='checkOut' i], input[placeholder*='Check out' i]",
+    "adults": null,
+    "search": "button:has-text('Search'), button:has-text('Find')",
+    "rate": null
+  },
+  "wyndhamhotels.com": {
+    "cookie_accept": ["button:has-text('Accept')"],
+    "open_dates": null,
+    "checkin": "input[name*='checkIn' i], input[placeholder*='Check-in' i], input[placeholder*='Check in' i]",
+    "checkout": "input[name*='checkOut' i], input[placeholder*='Check-out' i], input[placeholder*='Check out' i]",
+    "adults": null,
+    "search": "button:has-text('Search'), button:has-text('Find')",
+    "rate": null
+  },
+  "motel6.com": {
+    "cookie_accept": ["button:has-text('Accept')"],
+    "open_dates": null,
+    "checkin": "input[name*='checkIn' i], input[placeholder*='Check in' i]",
+    "checkout": "input[name*='checkOut' i], input[placeholder*='Check out' i]",
+    "adults": null,
+    "search": "button:has-text('Search'), button:has-text('Update')",
+    "rate": null
+  },
+"hilton.com": {
+  "cookie_accept": ["button:has-text('Accept')"],
+  "open_dates": "button:has-text('Close')",
+  "checkin": "input[name*='checkin' i], input[placeholder*='Check-in' i]",
+  "checkout": "input[name*='checkout' i], input[placeholder*='Check-out' i]",
+  "search": "button:has-text('Search'), button:has-text('Update')",
+  "rate": null
+},
+  "uptownsuites.com": {
+    "cookie_accept": ["button:has-text('Accept')"],
+    "open_dates": null,
+    "checkin": "input[name*='checkin' i], input[placeholder*='Check in' i]",
+    "checkout": "input[name*='checkout' i], input[placeholder*='Check out' i]",
+    "adults": null,
+    "search": "button:has-text('Search'), button:has-text('Find')",
+    "rate": null
+  },
+  "intownsuites.com": {
+    "cookie_accept": ["button:has-text('Accept')"],
+    "open_dates": null,
+    "checkin": "input[name*='checkin' i], input[id*='check' i]",
+    "checkout": "input[name*='checkout' i], input[id*='check' i]",
+    "adults": null,
+    "search": "button:has-text('Search'), input[type='submit']",
+    "rate": null
+  }
+}

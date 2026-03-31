@@ -1,0 +1,531 @@
+#!/usr/bin/env python
+"""rate_shop_runner_v3
+
+Fixes vs v2:
+- Prevents TargetClosedError from killing the run
+- Recreates the page if Hotels.com closes it
+- Continues processing remaining hotels safely
+"""
+import argparse
+import csv
+import json
+import re
+import sys
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Dict, Optional, Tuple
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+
+def hotels_com_build_url(base_url: str, chkin: date, nights: int, adults: int) -> str:
+    chkout = chkin + timedelta(days=nights)
+
+    parsed = urlparse(base_url)
+    qs = parse_qs(parsed.query)
+
+    # ✅ Update only what we control
+    qs["chkin"] = [chkin.isoformat()]
+    qs["chkout"] = [chkout.isoformat()]
+    qs["rm1"] = [f"a{adults}"]
+
+    # ✅ Force these if missing (safe)
+    qs.setdefault("x_pwa", ["1"])
+    qs.setdefault("rfrr", ["HSR"])
+    qs.setdefault("useRewards", ["false"])
+
+    new_query = urlencode(qs, doseq=True)
+
+    return urlunparse((
+        parsed.scheme,
+        parsed.netloc,
+        parsed.path,
+        parsed.params,
+        new_query,
+        parsed.fragment
+    ))
+
+import openpyxl
+from playwright.sync_api import sync_playwright
+
+
+MONEY_RE = re.compile(r"\$\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})?)")
+NIGHTLY_RE = re.compile(r"\$\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})?)\s*nightly", re.IGNORECASE)
+BAD_CONTEXT = ("total", "tax", "taxes", "fees", "per stay", "includes")
+
+
+def parse_money(text: str) -> Optional[float]:
+    if not text:
+        return None
+    m = MONEY_RE.search(text.replace("\u00a0", " "))
+    if not m:
+        return None
+    try:
+        return float(m.group(1).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def excel_serial_from_date(d: date) -> int:
+    base = date(1899, 12, 30)
+    return (d - base).days
+
+
+def add_query_params(url: str, updates: Dict[str, str]) -> str:
+    parts = urlparse(url)
+    qs = parse_qs(parts.query, keep_blank_values=True)
+    for k, v in updates.items():
+        qs[k] = [v]
+    flat = {k: v[0] for k, v in qs.items()}
+    new_query = urlencode(flat, doseq=False)
+    return urlunparse((parts.scheme, parts.netloc, parts.path, parts.params, new_query, parts.fragment))
+
+
+@dataclass
+class RateResult:
+    nightly_s: Optional[float] = None
+    nightly_d: Optional[float] = None
+    weekly_s: Optional[float] = None
+    weekly_d: Optional[float] = None
+    monthly_s: Optional[float] = None
+    monthly_d: Optional[float] = None
+    source: str = ""
+    notes: str = ""
+
+
+# -------------------------
+# Safe debug capture (won't crash if page/context closed)
+# -------------------------
+
+def safe_debug_dump(page, debug_dir: Path, safe_name: str):
+    try:
+        debug_dir.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        return
+
+    try:
+        if page and not page.is_closed():
+            page.screenshot(path=str(debug_dir / f"{safe_name}.png"), full_page=True)
+    except Exception:
+        pass
+
+    try:
+        if page and not page.is_closed():
+            (debug_dir / f"{safe_name}.html").write_text(page.content(), encoding="utf-8")
+    except Exception:
+        pass
+
+
+# -------------------------
+# Hotels.com handler (URL-based, room-only nightly)
+# -------------------------
+
+def hotels_com_build_url(base_url: str, chkin: date, nights: int, adults: int) -> str:
+    chkout = chkin + timedelta(days=nights)
+
+    updates = {
+        "chkin": chkin.isoformat(),
+        "chkout": chkout.isoformat(),
+        "rm1": f"a{adults}",
+        "x_pwa": "1",
+        "rfrr": "HSR",
+        "useRewards": "false",   # ✅ REQUIRED
+    }
+
+    return add_query_params(base_url, updates)
+
+
+def safe_all_text_contents(locator, limit=800):
+    texts = locator.all_text_contents()  # node.textContent
+    if not texts:
+        return []
+    out = []
+    for t in texts[:limit]:
+        if not t:
+            continue
+        t = t.strip()
+        if t:
+            out.append(t)
+    return out
+
+
+def hotels_com_extract_room_only_nightly(page) -> Tuple[Optional[float], str]:
+    page.wait_for_timeout(1500)
+    page.wait_for_function(
+        """() => (document.querySelector('#Offers') || document.querySelector('[data-stid="property-offers"]') || document.body.innerText.includes('$'))""",
+        timeout=30000,
+    )
+
+    offers = page.locator("#Offers")
+    if offers.count() == 0:
+        return None, "No #Offers"
+
+    texts = safe_all_text_contents(offers.locator(":visible"), limit=1200)
+
+    for txt in texts:
+        low = txt.lower()
+        m = NIGHTLY_RE.search(txt)
+        if not m:
+            continue
+        if any(bad in low for bad in BAD_CONTEXT):
+            continue
+        val = float(m.group(1).replace(",", ""))
+        return val, "StrategyA1 (room-only '$X nightly')"
+
+    nightly_nodes = offers.locator(":visible").filter(has_text=re.compile(r"\bnightly\b", re.IGNORECASE))
+    for txt in safe_all_text_contents(nightly_nodes, limit=400):
+        low = txt.lower()
+        if any(bad in low for bad in BAD_CONTEXT):
+            continue
+        val = parse_money(txt)
+        if val:
+            return val, "StrategyA2 (nightly node + money)"
+
+    money_nodes = offers.locator(":visible").filter(has_text="$")
+    for txt in safe_all_text_contents(money_nodes, limit=500):
+        low = txt.lower()
+        if any(w in low for w in ("save", "off", "discount", "credit", "coupon", "earn", "onekey", "cash")):
+            continue
+        if any(bad in low for bad in BAD_CONTEXT):
+            continue
+        val = parse_money(txt)
+        if val:
+            return val, "StrategyB (filtered money scan)"
+
+    return None, "Not found"
+
+
+def handle_hotels_com(page, url: str, checkin: date, nights: int, adults: int, debug_dir: Path) -> Tuple[Optional[float], str]:
+    target = hotels_com_build_url(url, checkin, nights, adults)
+
+    try:
+        page.goto(target, wait_until="domcontentloaded")
+        return hotels_com_extract_room_only_nightly(page)
+    except Exception as e:
+        stamp = datetime.now().strftime("%H%M%S")
+        safe_name = re.sub(r"[^A-Za-z0-9]+", "_", f"hotelscom_{adults}a_{nights}n_{stamp}")
+        safe_debug_dump(page, debug_dir, safe_name)
+        return None, f"ERROR: {type(e).__name__}: {e}"
+
+
+# -------------------------
+# Generic handler (best-effort)
+# -------------------------
+
+def click_if_exists(page, selector: str) -> bool:
+    loc = page.locator(selector)
+    if loc.count() > 0:
+        try:
+            loc.first.click(timeout=1500)
+            return True
+        except Exception:
+            return False
+    return False
+
+
+def fill_date_input(page, selector: str, value: str) -> bool:
+    loc = page.locator(selector)
+    if loc.count() == 0:
+        return False
+    try:
+        loc.first.click(timeout=1500)
+        loc.first.fill("")
+        loc.first.type(value, delay=20)
+        return True
+    except Exception:
+        try:
+            loc.first.fill(value)
+            return True
+        except Exception:
+            return False
+
+
+def generic_extract_price(page) -> Optional[float]:
+    text = page.locator("body").text_content() or ""
+    for line in text.splitlines():
+        l = line.strip()
+        if not l:
+            continue
+        low = l.lower()
+        if "$" in l and ("nightly" in low or "per night" in low or "night" in low):
+            val = parse_money(l)
+            if val and 20 <= val <= 2000:
+                return val
+    val = parse_money(text)
+    if val and 20 <= val <= 2000:
+        return val
+    return None
+
+
+def handle_generic_site(page, url: str, checkin: date, nights: int, adults: int, selectors: Dict, debug_dir: Path) -> Tuple[Optional[float], str]:
+    chkout = checkin + timedelta(days=nights)
+    try:
+        page.goto(url, wait_until="domcontentloaded")
+        page.wait_for_timeout(1500)
+
+        for cookie_sel in selectors.get("cookie_accept", []):
+            click_if_exists(page, cookie_sel)
+
+        if selectors.get("open_dates"):
+            click_if_exists(page, selectors["open_dates"])
+
+        if selectors.get("checkin"):
+            fill_date_input(page, selectors["checkin"], checkin.strftime("%m/%d/%Y")) or fill_date_input(page, selectors["checkin"], checkin.isoformat())
+        if selectors.get("checkout"):
+            fill_date_input(page, selectors["checkout"], chkout.strftime("%m/%d/%Y")) or fill_date_input(page, selectors["checkout"], chkout.isoformat())
+
+        if selectors.get("search"):
+            click_if_exists(page, selectors["search"])
+        else:
+            for label in ("Search", "Check rates", "Update", "Find a room", "View rates"):
+                try:
+                    page.get_by_role("button", name=re.compile(label, re.IGNORECASE)).click(timeout=1500)
+                    break
+                except Exception:
+                    continue
+
+        page.wait_for_timeout(2500)
+
+        if selectors.get("rate"):
+            try:
+                txt = page.locator(selectors["rate"]).first.text_content(timeout=5000) or ""
+                val = parse_money(txt)
+                if val:
+                    return val, "Selector rate"
+            except Exception:
+                pass
+
+        val = generic_extract_price(page)
+        if val:
+            return val, "Generic extract"
+
+        stamp = datetime.now().strftime("%H%M%S")
+        safe_name = re.sub(r"[^A-Za-z0-9]+", "_", f"generic_{adults}a_{nights}n_{stamp}")
+        safe_debug_dump(page, debug_dir, safe_name)
+        return None, "Not found"
+
+    except Exception as e:
+        stamp = datetime.now().strftime("%H%M%S")
+        safe_name = re.sub(r"[^A-Za-z0-9]+", "_", f"generic_{adults}a_{nights}n_{stamp}")
+        safe_debug_dump(page, debug_dir, safe_name)
+        return None, f"ERROR: {type(e).__name__}: {e}"
+
+
+# -------------------------
+# Workbook I/O
+# -------------------------
+
+def load_sites_from_compset(path: Path, url_column: str = "URL") -> Dict[str, str]:
+    wb = openpyxl.load_workbook(path)
+    ws = wb["Hotels"] if "Hotels" in wb.sheetnames else wb.active
+
+    header = [c.value for c in next(ws.iter_rows(min_row=1, max_row=1))]
+    header_norm = [str(h).strip() if h is not None else "" for h in header]
+
+    def col_index(name: str) -> int:
+        if name in header_norm:
+            return header_norm.index(name) + 1
+        low = [h.lower() for h in header_norm]
+        if name.lower() in low:
+            return low.index(name.lower()) + 1
+        return 0
+
+    col_hotel = col_index("Hotel")
+    if not col_hotel:
+        raise ValueError("Sites workbook missing 'Hotel' column")
+
+    col_url = col_index(url_column)
+    if not col_url:
+        col_url = col_index("URL")
+
+    if not col_url:
+        raise ValueError(f"Sites workbook missing URL column '{url_column}' and fallback 'URL'")
+
+    sites = {}
+    for row in ws.iter_rows(min_row=2):
+        hotel = row[col_hotel - 1].value
+        url = row[col_url - 1].value
+        if hotel and url:
+            sites[str(hotel).strip()] = str(url).strip()
+    return sites
+
+
+def map_template_rows(ws) -> Tuple[Dict[str, int], Dict[str, int]]:
+    headers = {}
+    for c in ws[1]:
+        if c.value is None:
+            continue
+        headers[str(c.value).strip()] = c.col_idx
+
+    hotel_col = headers.get("Hotel")
+    if not hotel_col:
+        raise ValueError("Template sheet missing 'Hotel' column")
+
+    hotel_to_row = {}
+    for r in range(2, ws.max_row + 1):
+        v = ws.cell(row=r, column=hotel_col).value
+        if v:
+            hotel_to_row[str(v).strip()] = r
+
+    return hotel_to_row, headers
+
+
+def write_rate_to_template(ws, row: int, cols: Dict[str, int], d_serial: int, rr: RateResult):
+    def set_cell(name: str, value):
+        if name in cols:
+            ws.cell(row=row, column=cols[name]).value = value
+
+    set_cell("Date", d_serial)
+    set_cell("Nightly_S", rr.nightly_s)
+    set_cell("Nightly_D", rr.nightly_d)
+    set_cell("Weekly_S", rr.weekly_s)
+    set_cell("Weekly_D", rr.weekly_d)
+    set_cell("Monthly_S", rr.monthly_s)
+    set_cell("Monthly_D", rr.monthly_d)
+    set_cell("Source", rr.source)
+    set_cell("Notes", rr.notes)
+
+
+def ensure_page(context, page):
+    try:
+        if page is None or page.is_closed():
+            return context.new_page()
+        return page
+    except Exception:
+        return context.new_page()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--checkin", default=date.today().isoformat(), help="YYYY-MM-DD")
+    ap.add_argument("--template", required=True)
+    ap.add_argument("--sites", default="Compset_Sites.xlsx")
+    ap.add_argument("--url_column", default="URL", help="Column name in sites workbook to use for URLs (e.g., 'Hotels.com URL')")
+    ap.add_argument("--selectors", default="selectors_config.json")
+    ap.add_argument("--headless", default="false")
+    ap.add_argument("--outdir", default=".")
+    args = ap.parse_args()
+
+    checkin = date.fromisoformat(args.checkin)
+    template_path = Path(args.template)
+    sites_path = Path(args.sites)
+    selectors_path = Path(args.selectors)
+    outdir = Path(args.outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    headless = str(args.headless).lower() in ("1", "true", "yes", "y")
+
+    selectors = {}
+    if selectors_path.exists():
+        selectors = json.loads(selectors_path.read_text(encoding="utf-8"))
+
+    sites = load_sites_from_compset(sites_path, url_column=args.url_column)
+    print(f"Using URL column: {args.url_column}")
+
+    wb = openpyxl.load_workbook(template_path)
+    if "Manual Shop" not in wb.sheetnames:
+        raise ValueError("Template missing 'Manual Shop' sheet")
+    ws = wb["Manual Shop"]
+    hotel_to_row, cols = map_template_rows(ws)
+
+    run_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    debug_dir = outdir / f"debug_run_{run_stamp}"
+    results_csv = outdir / f"rate_shop_results_{run_stamp}.csv"
+
+    with results_csv.open("w", newline="", encoding="utf-8") as fcsv:
+        writer = csv.DictWriter(
+            fcsv,
+            fieldnames=["Hotel", "URL", "Nightly_S", "Nightly_D", "Weekly_S", "Weekly_D", "Monthly_S", "Monthly_D", "Source", "Notes"],
+        )
+        writer.writeheader()
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=headless)
+            context = browser.new_context()
+            page = context.new_page()
+
+            for hotel, url in sites.items():
+                print(f"\n=== {hotel} ===")
+                print(f"URL: {url}")
+
+                rr = RateResult(source=urlparse(url).netloc)
+                domain = urlparse(url).netloc.lower()
+                url_l = url.lower()
+                is_hotels = ("hotels.com" in domain) or ("hotels.com/ho" in url_l)
+
+                # match selectors by domain fragment
+                domain_key = None
+                for k in selectors.keys():
+                    if k.lower() in domain:
+                        domain_key = k
+                        break
+                dom_selectors = selectors.get(domain_key, {}) if domain_key else {}
+
+                for nights, bucket in [(1, "nightly"), (7, "weekly"), (30, "monthly")]:
+                    for adults, occ in [(1, "S"), (2, "D")]:
+                        print(f"  - {nights} nights, {adults} adult(s)")
+
+                        # Ensure we still have an open page
+                        page = ensure_page(context, page)
+
+                        if is_hotels:
+                            rate, how = handle_hotels_com(page, url, checkin, nights, adults, debug_dir)
+                        else:
+                            rate, how = handle_generic_site(page, url, checkin, nights, adults, dom_selectors, debug_dir)
+
+                        if bucket == "nightly" and occ == "S":
+                            rr.nightly_s = rate
+                        elif bucket == "nightly" and occ == "D":
+                            rr.nightly_d = rate
+                        elif bucket == "weekly" and occ == "S":
+                            rr.weekly_s = rate
+                        elif bucket == "weekly" and occ == "D":
+                            rr.weekly_d = rate
+                        elif bucket == "monthly" and occ == "S":
+                            rr.monthly_s = rate
+                        elif bucket == "monthly" and occ == "D":
+                            rr.monthly_d = rate
+
+                        if rate is None and how:
+                            rr.notes = (rr.notes + " | " if rr.notes else "") + f"{nights}n {adults}a: {how}"
+
+                if hotel in hotel_to_row:
+                    d_serial = excel_serial_from_date(checkin)
+                    write_rate_to_template(ws, hotel_to_row[hotel], cols, d_serial, rr)
+                else:
+                    rr.notes = (rr.notes + " | " if rr.notes else "") + "Hotel not found in template"
+
+                writer.writerow(
+                    {
+                        "Hotel": hotel,
+                        "URL": url,
+                        "Nightly_S": rr.nightly_s,
+                        "Nightly_D": rr.nightly_d,
+                        "Weekly_S": rr.weekly_s,
+                        "Weekly_D": rr.weekly_d,
+                        "Monthly_S": rr.monthly_s,
+                        "Monthly_D": rr.monthly_d,
+                        "Source": rr.source,
+                        "Notes": rr.notes,
+                    }
+                )
+
+            try:
+                browser.close()
+            except Exception:
+                pass
+
+    out_xlsx = outdir / f"manual_rate_shop_template_AUTOFILL_{run_stamp}.xlsx"
+    wb.save(out_xlsx)
+
+    print("\nDONE")
+    print(f"Updated template: {out_xlsx}")
+    print(f"Results CSV:      {results_csv}")
+    print(f"Debug folder:     {debug_dir}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nInterrupted")
+        sys.exit(1)

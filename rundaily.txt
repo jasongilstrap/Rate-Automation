@@ -1,0 +1,121 @@
+@echo off
+setlocal EnableExtensions EnableDelayedExpansion
+title RateShop RunDaily – Executive Synthesis (v8 Recovery Engine)
+
+REM ======================================================
+REM ROOT (MUST COME FIRST)
+REM ======================================================
+set "ROOT=%CD%"
+
+REM ======================================================
+REM PIN EXECUTIVE SCRIPT (SOURCE OF TRUTH)
+REM ======================================================
+set "SCRIPT=%ROOT%\rateshop_executive_engine_OCCUPANCY_RECOVERY_v8.py"
+
+if not exist "%SCRIPT%" (
+    echo ERROR: Executive script not found:
+    echo   %SCRIPT%
+    pause
+    exit /b 1
+)
+
+REM ======================================================
+REM CONFIG
+REM ======================================================
+set "INPUT=%ROOT%\input"
+set "HISTORY=%ROOT%\history"
+set "OUTPUT=%ROOT%\output"
+set "SYSREPORTS=%ROOT%\system reports"
+set "PYTHON=python"
+
+REM ======================================================
+REM LOG FILE
+REM ======================================================
+if not exist "%OUTPUT%" mkdir "%OUTPUT%"
+for /f %%i in ('powershell -NoProfile -command "Get-Date -Format yyyy-MM-dd"') do set "TODAY=%%i"
+set "LOG=%OUTPUT%\rundaily_%TODAY%.log"
+
+> "%LOG%" echo === RUN START %DATE% %TIME% ===
+>>"%LOG%" echo ROOT=%ROOT%
+>>"%LOG%" echo SCRIPT=%SCRIPT%
+>>"%LOG%" echo.
+
+REM ======================================================
+REM INPUT FILE CHECK
+REM ======================================================
+set "INPUT_FILE=%INPUT%\manual_rate_shop_template_WSSCentennial_ops_input.xlsx"
+if not exist "%INPUT_FILE%" (
+    echo ERROR: Input file not found
+    >>"%LOG%" echo ERROR: Input file not found: %INPUT_FILE%
+    goto :done_error
+)
+
+REM ======================================================
+REM SOFT WARNINGS (NON-FATAL)
+REM ======================================================
+dir /b "%SYSREPORTS%\Occupancy Snapshot_*.csv" >nul 2>&1 || (
+    echo WARN: No Occupancy Snapshot CSVs found
+    >>"%LOG%" echo WARN: No Occupancy Snapshot CSVs found
+)
+
+dir /b "%SYSREPORTS%\Hotel Statistics_*.csv" >nul 2>&1 || (
+    echo WARN: No Hotel Statistics CSVs found
+    >>"%LOG%" echo WARN: No Hotel Statistics CSVs found
+)
+
+dir /b /s "%ROOT%\STR\Weekly STAR_*.xlsx" >nul 2>&1 || (
+    echo WARN: No Weekly STAR files found (RGI bias skipped)
+    >>"%LOG%" echo WARN: No Weekly STAR files found
+)
+
+REM ======================================================
+REM LIGHTHOUSE LOS1 CHECK
+REM ======================================================
+set "LH_FOUND="
+for /f "delims=" %%L in ('dir /b "%ROOT%\Lighthouse\*.xlsx" 2^>nul ^| findstr /i "los1" ^| findstr /i "members_only"') do (
+    set "LH_FOUND=1"
+)
+
+if not defined LH_FOUND (
+    echo WARN: No Lighthouse LOS1 file found
+    >>"%LOG%" echo WARN: No Lighthouse LOS1 file found
+) else (
+    >>"%LOG%" echo Lighthouse LOS1: FOUND
+)
+
+REM ======================================================
+REM ARCHIVE INPUT (FOR TRAILING ADR)
+REM ======================================================
+if not exist "%HISTORY%" mkdir "%HISTORY%"
+copy /y "%INPUT_FILE%" "%HISTORY%\manual_%TODAY%.xlsx" >nul 2>&1
+
+REM ======================================================
+REM RUN EXECUTIVE ENGINE
+REM ======================================================
+echo Running executive synthesis...
+>>"%LOG%" echo Running: %PYTHON% "%SCRIPT%"
+
+%PYTHON% "%SCRIPT%" >>"%LOG%" 2>&1
+set "PY_EXIT=%ERRORLEVEL%"
+
+>>"%LOG%" echo Python exit code: %PY_EXIT%
+
+if not "%PY_EXIT%"=="0" goto :done_error
+
+REM ======================================================
+REM SUCCESS
+REM ======================================================
+>>"%LOG%" echo === RUN END %DATE% %TIME% ===
+echo Success. Log written to:
+echo   %LOG%
+goto :done
+
+:done_error
+>>"%LOG%" echo === RUN END (ERROR) %DATE% %TIME% ===
+echo FAILED. See log:
+echo   %LOG%
+
+:done
+pause
+endlocal
+exit /b %PY_EXIT%

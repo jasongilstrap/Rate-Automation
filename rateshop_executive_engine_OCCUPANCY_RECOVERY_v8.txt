@@ -1,0 +1,1679 @@
+# -*- coding: utf-8 -*-
+"""RateShop Executive Build — WSS Centennial (SYSTEM REPORTS ONLY, v8 Daily Input Driver + Lighthouse LOS1 Forward Pressure + STR Weekly Bias Guardrail)
+
+What changed vs v3:
+- Enforces STR (STAR) actuals backfill for CLOSED stay dates (<= biz_date-1):
+    * STR ADR (tracking) replaces internal ADR
+    * STR RevPAR replaces internal RevPAR
+    * STR Occupancy % replaces snapshot Occ%
+    * Total Occupied Rooms replaces snapshot Occ Rooms
+  Source: Hotel Statistics system report CSV (by embedded Business Date).
+- Executive Summary "Market Diagnosis" now renders as ONE plain-English paragraph
+  written for non-analyst readers (e.g., Walter/Mike), instead of line-by-line bullets.
+
+Inputs:
+- C:\\RateShop\\input\\manual_rate_shop_template_WSSCentennial_ops_input.xlsx
+- C:\\RateShop\\system reports\\Occupancy Snapshot_*.csv
+- C:\\RateShop\\system reports\\Hotel Statistics_*.csv
+
+Output:
+- C:\\RateShop\\output\\executive_final_option1_YYYY-MM-DD.pdf
+
+NOTE: This script requires ReportLab:
+  python -m pip install reportlab
+"""
+
+import os
+import re
+import glob
+import math
+import traceback
+import warnings
+from pathlib import Path
+from datetime import datetime, timedelta, date
+from contextlib import contextmanager
+from typing import Dict, Any, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+
+import sys
+try:
+    sys.stdout.reconfigure(encoding='utf-8', errors='ignore')
+except Exception:
+    pass
+
+from reportlab.lib.pagesizes import letter
+from reportlab.lib import colors
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+
+warnings.filterwarnings("ignore")
+
+# =========================
+# Paths / constants
+# =========================
+ROOT = Path(r"C:\\RateShop")
+INPUT_DIR = ROOT / "input"
+HISTORY_DIR = ROOT / "history"
+OUTPUT_DIR = ROOT / "output"
+SYSTEM_REPORTS_DIR = ROOT / "system reports"
+
+INPUT_FILE = INPUT_DIR / "manual_rate_shop_template_WSSCentennial_ops_input.xlsx"
+MANUAL_SHEET = "Manual Shop"
+WSS_SHEET = "WSS_Rates"
+OPS_SHEET = "OPS_Input"  # optional
+
+WSS_NAME = "WSS Centennial"
+
+NETROOMS_NEG = -5
+LABEL_RATE_CUT = "RATE CUT"
+LABEL_HOLD = "HOLD"
+LABEL_RATE_LIFT = "RATE LIFT"
+
+TARGET_INDEX_MID = 0.93
+NUDGE_LIFT = +1.0
+NUDGE_HOLD = 0.0
+NUDGE_CUT = -2.0
+
+MONTHLY_FLOOR_PCT = 0.05
+
+# =========================
+# Occupancy-Recovery Strategy (Aggressive vs Winners)
+# Weekly anchored to Nightly; Monthly set 1–3% over Nightly
+# =========================
+RECOVERY_MODE_LABEL = 'Recovery Mode ON'
+WINNER_TOP_N = 5
+AGGRESSIVE_WINNER_UNDERCUT = 0.98   # undercut winner nightly median by ~2% on soft dates
+WEEKLY_TO_NIGHTLY_MULT = 1.00       # weekly ADR-equivalent = nightly
+MONTHLY_TO_NIGHTLY_MIN = 1.01      # monthly at least +1% over nightly
+MONTHLY_TO_NIGHTLY_MAX = 1.03      # monthly at most +3% over nightly
+SOLDOUT_RATIO_TRIGGER = 0.25        # if >=25% blanks in weekly/monthly comps, treat as sold-out pressure
+MONTHLY_FLOOR_PCT_AGG = 0.00        # disable monthly floor during recovery (allows monthly ~= nightly band)
+
+TRAILING_DAYS = 9
+
+PRIMARY_KEYWORDS = ("ESA", "Mainstay", "InTown")
+
+# =========================
+# STR Weekly (STAR) bias guardrail (optional; updated weekly Tuesday)
+# =========================
+STR_WEEKLY_GLOB = ("Weekly STAR_*_USD-E-live.xlsx", "Weekly STAR_*live.xlsx", "Weekly STAR*.xlsx")
+RGI_TARGET_TOP = 115.0
+RGI_TARGET_OK = 105.0
+
+# =========================
+# Lighthouse LOS1 (Brand.com member) forward pressure (daily 60-day feed)
+# =========================
+LIGHTHOUSE_DIRNAME = 'Lighthouse'
+LH_LOS1_GLOB = (
+    '*los1*members_only*2guests*.xlsx',
+    '*members_only*los1*2guests*.xlsx',
+    '*los1*members_only*.xlsx',
+    '*members_only*los1*.xlsx',
+)
+LH_PRESSURE_GAP_CUT = 3.0   # $ above compset median = pressure to cut
+LH_PRESSURE_GAP_LIFT = -5.0 # $ below compset median = opportunity to lift
+RATE_COLS = ["Nightly_S", "Nightly_D", "Weekly_S", "Weekly_D", "Monthly_S", "Monthly_D"]
+
+# Symbols (override later if font fallback)
+SYM_EMDASH = "—"
+SYM_ENDASH = "–"
+SYM_DELTA = "Δ"
+ARROW_UP, ARROW_DOWN, ARROW_RIGHT = "↑", "↓", "→"
+
+# =========================
+# Font handling (Unicode)
+# =========================
+
+def _register_unicode_font() -> Tuple[str, str, bool]:
+    candidates = [
+        # Windows
+        (r"C:\\Windows\\Fonts\\segoeui.ttf", r"C:\\Windows\\Fonts\\segoeuib.ttf", "SegoeUI"),
+        (r"C:\\Windows\\Fonts\\arial.ttf", r"C:\\Windows\\Fonts\\arialbd.ttf", "Arial"),
+        # Common Linux
+        (r"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", r"/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "DejaVuSans"),
+        (r"/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", r"/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", "LiberationSans"),
+    ]
+    for reg_path, bold_path, base_name in candidates:
+        try:
+            if Path(reg_path).exists() and Path(bold_path).exists():
+                reg_name = f"{base_name}-Reg"
+                bold_name = f"{base_name}-Bold"
+                if reg_name not in pdfmetrics.getRegisteredFontNames():
+                    pdfmetrics.registerFont(TTFont(reg_name, reg_path))
+                if bold_name not in pdfmetrics.getRegisteredFontNames():
+                    pdfmetrics.registerFont(TTFont(bold_name, bold_path))
+                return reg_name, bold_name, True
+        except Exception:
+            continue
+    return "Helvetica", "Helvetica-Bold", False
+
+
+FONT_REG, FONT_BOLD, UNICODE_OK = _register_unicode_font()
+if not UNICODE_OK:
+    SYM_EMDASH = "-"
+    SYM_ENDASH = "-"
+    SYM_DELTA = "Delta"
+    ARROW_UP, ARROW_DOWN, ARROW_RIGHT = "^", "v", ">"
+
+# =========================
+# Excel IO
+# =========================
+
+@contextmanager
+def excel_file(path: Path):
+    xl = pd.ExcelFile(path, engine="openpyxl")
+    try:
+        yield xl
+    finally:
+        del xl
+
+
+_EXCEL_EPOCH = datetime(1899, 12, 30)
+
+
+def to_date(v) -> Optional[date]:
+    if v is None or (isinstance(v, float) and np.isnan(v)):
+        return None
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, date):
+        return v
+    if isinstance(v, (int, float)) and v > 30000:
+        try:
+            return (_EXCEL_EPOCH + timedelta(days=float(v))).date()
+        except Exception:
+            pass
+    s = str(v).strip()
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m/%d/%y", "%m/%d/%Y %H:%M:%S", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(s.split()[0], fmt).date()
+        except Exception:
+            continue
+    try:
+        return pd.to_datetime(s).date()
+    except Exception:
+        return None
+
+
+def load_workbook(p: Path) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    with excel_file(p) as xl:
+        manual = pd.read_excel(xl, MANUAL_SHEET)
+        wss = pd.read_excel(xl, WSS_SHEET)
+        ops = pd.read_excel(xl, OPS_SHEET) if OPS_SHEET in xl.sheet_names else pd.DataFrame()
+
+    manual.columns = [str(c).strip() for c in manual.columns]
+    wss.columns = [str(c).strip() for c in wss.columns]
+    ops.columns = [str(c).strip() for c in ops.columns]
+
+    if "Date" in manual.columns:
+        manual["Date"] = manual["Date"].apply(to_date)
+    if "Date" in wss.columns:
+        wss["Date"] = wss["Date"].apply(to_date)
+    if "Date" in ops.columns:
+        ops["Date"] = ops["Date"].apply(to_date)
+
+    for c in ("Scheduled_Arrivals", "Scheduled_Departures"):
+        if c not in ops.columns:
+            ops[c] = np.nan
+
+    if len(ops) > 0:
+        ops["Net_Rooms_Scheduled"] = (
+            pd.to_numeric(ops["Scheduled_Arrivals"], errors="coerce")
+            - pd.to_numeric(ops["Scheduled_Departures"], errors="coerce")
+        )
+    else:
+        ops["Net_Rooms_Scheduled"] = np.nan
+
+    return manual, wss, ops
+
+
+def find_base_date(manual: pd.DataFrame, wss: pd.DataFrame) -> date:
+    cands = []
+    if "Date" in wss.columns and len(wss["Date"].dropna()):
+        cands.append(max(wss["Date"].dropna()))
+    if "Date" in manual.columns and len(manual["Date"].dropna()):
+        cands.append(max(manual["Date"].dropna()))
+    return max(cands) if cands else datetime.today().date()
+
+
+# =========================
+# OPS (optional) helpers
+# =========================
+
+def ops_vals(ops_df: pd.DataFrame, d: date) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+    if ops_df is None or ops_df.empty or "Date" not in ops_df.columns:
+        return None, None, None
+    r = ops_df.loc[ops_df["Date"] == d]
+    if r.empty:
+        return None, None, None
+
+    arr = r["Scheduled_Arrivals"].iloc[0] if "Scheduled_Arrivals" in r.columns else None
+    dep = r["Scheduled_Departures"].iloc[0] if "Scheduled_Departures" in r.columns else None
+    net = r["Net_Rooms_Scheduled"].iloc[0] if "Net_Rooms_Scheduled" in r.columns else None
+
+    def to_i(x):
+        try:
+            if x is None or (isinstance(x, float) and np.isnan(x)):
+                return None
+            return int(float(x))
+        except Exception:
+            return None
+
+    return to_i(arr), to_i(dep), to_i(net)
+
+
+# =========================
+# WSS advertised ADR baseline (FOR HEATMAP)
+# =========================
+
+def wss_advertised_avg_adr(wss_df: pd.DataFrame, d: date) -> float:
+    if wss_df is None or wss_df.empty:
+        return float("nan")
+    row = wss_df.loc[wss_df["Date"] == d]
+    if row.empty:
+        row = wss_df.tail(1)
+    r = row.iloc[0]
+    vals = pd.to_numeric(pd.Series([r.get(c, np.nan) for c in RATE_COLS]), errors="coerce")
+    return float(vals.mean()) if len(vals) else float("nan")
+
+
+# =========================
+# System report indexing by embedded Business Date
+# =========================
+
+def _extract_business_date_from_lines(lines) -> Optional[date]:
+    for ln in lines[:10]:
+        if "Business Date" in ln:
+            m = re.search(r"Business\s*Date:\s*([0-9]{1,2}/[0-9]{1,2}/[0-9]{4})", ln.replace("\xa0", " "))
+            if m:
+                return to_date(m.group(1))
+    return None
+
+
+def build_report_index(prefix: str) -> Dict[date, Path]:
+    idx: Dict[date, Path] = {}
+    patt = str(SYSTEM_REPORTS_DIR / f"{prefix}_*.csv")
+    for fp in glob.glob(patt):
+        p = Path(fp)
+        try:
+            lines = p.read_text(encoding="utf-8-sig", errors="ignore").splitlines()
+        except Exception:
+            continue
+        bd = _extract_business_date_from_lines(lines)
+        if bd:
+            idx[bd] = p
+        else:
+            m = re.search(r"_(\d{4}-\d{2}-\d{2})\.csv$", p.name)
+            if m:
+                d = to_date(m.group(1))
+                if d:
+                    idx[d] = p
+    return idx
+
+
+def resolve_report(prefix: str, target_biz_date: date, index_cache: Dict[str, Dict[date, Path]]) -> Optional[Path]:
+    if prefix not in index_cache:
+        index_cache[prefix] = build_report_index(prefix)
+    idx = index_cache[prefix]
+    if not idx:
+        return None
+    if target_biz_date in idx:
+        return idx[target_biz_date]
+    priors = [d for d in idx.keys() if d <= target_biz_date]
+    if priors:
+        return idx[max(priors)]
+    return idx[max(idx.keys())]
+
+
+# =========================
+# CSV parsing helpers
+# =========================
+
+def _to_num(x) -> Optional[float]:
+    if x is None or (isinstance(x, float) and np.isnan(x)):
+        return None
+    if isinstance(x, (int, float)):
+        return float(x)
+    s = str(x).strip().strip('"')
+    if s == "" or s.lower() in ("nan", "none"):
+        return None
+    s = s.replace(",", "").replace("$", "").replace("%", "")
+    try:
+        return float(s)
+    except Exception:
+        return None
+
+
+def _pct(x) -> Optional[float]:
+    v = _to_num(x)
+    if v is None:
+        return None
+    return v / 100.0 if v > 1.0 else v
+
+
+def load_occ_snapshot_csv(path: Optional[Path]) -> Dict[date, Dict[str, Any]]:
+    """Parse the *system report* Occupancy Snapshot export."""
+    if not path or not Path(path).exists():
+        return {}
+    try:
+        lines = Path(path).read_text(encoding="utf-8-sig", errors="ignore").splitlines()
+    except Exception:
+        return {}
+
+    header_idx = None
+    for i, ln in enumerate(lines[:200]):
+        if '"Date"' in ln and 'Arrivals' in ln and ('Due Out' in ln or 'DueOut' in ln):
+            header_idx = i
+            break
+    if header_idx is None:
+        for i, ln in enumerate(lines[:200]):
+            if ln.strip().lstrip('"').startswith('Date') and 'Arrivals' in ln:
+                header_idx = i
+                break
+    if header_idx is None:
+        return {}
+
+    from io import StringIO
+    txt = "\n".join(lines[header_idx:])
+    try:
+        df = pd.read_csv(StringIO(txt), engine="python")
+    except Exception:
+        df = pd.read_csv(StringIO(txt), engine="python", on_bad_lines="skip")
+
+    df.columns = [str(c).strip().strip('"') for c in df.columns]
+
+    def col_pick(*names) -> Optional[str]:
+        for n in names:
+            for c in df.columns:
+                if str(c).strip().lower() == n.lower():
+                    return c
+        for n in names:
+            nlow = n.lower()
+            for c in df.columns:
+                if nlow in str(c).lower():
+                    return c
+        return None
+
+    date_col = col_pick("Date")
+    arr_col = col_pick("Arrivals")
+    dep_col = col_pick("Due Out", "DueOut", "Departures")
+    occr_col = col_pick("Occ Rooms", "Occupied", "Occ Rms")
+    occp_col = col_pick("Occ %", "Occ%", "Occ Percent", "OccPercent")
+    adr_col = col_pick("ADR")
+    rev_col = col_pick("RevPar", "RevPAR")
+
+    if not date_col:
+        return {}
+
+    out: Dict[date, Dict[str, Any]] = {}
+    for _, r in df.iterrows():
+        d = to_date(r.get(date_col))
+        if not d:
+            continue
+        arr = _to_num(r.get(arr_col)) if arr_col else None
+        dep = _to_num(r.get(dep_col)) if dep_col else None
+        arr_i = int(arr) if arr is not None else None
+        dep_i = int(dep) if dep is not None else None
+        net_i = (arr_i - dep_i) if (arr_i is not None and dep_i is not None) else None
+
+        occ_rooms_num = _to_num(r.get(occr_col)) if occr_col else None
+        out[d] = {
+            "OccRooms": int(occ_rooms_num) if occ_rooms_num is not None else None,
+            "OccPct": _pct(r.get(occp_col)) if occp_col else None,
+            "ADR": _to_num(r.get(adr_col)) if adr_col else None,
+            "RevPAR": _to_num(r.get(rev_col)) if rev_col else None,
+            "Arrivals": arr_i,
+            "Departures": dep_i,
+            "Net": net_i,
+        }
+    return out
+
+
+def load_hotel_statistics_csv(path: Optional[Path]) -> Dict[date, Dict[str, Any]]:
+    """Parse Hotel Statistics system report.
+
+    v4: We treat Hotel Statistics as the authoritative ACTUALS source for CLOSED days,
+    and we backfill STR tracking metrics:
+      - Total Occupied Rooms
+      - STR Occ% of Total Rooms
+      - STR ADR for Total Revenue Rooms (tracking ADR)
+      - STR RevPAR
+      - Today's Activity Arrivals/Departures/Net
+
+    Returns dict keyed by business date.
+    """
+    if not path or not Path(path).exists():
+        return {}
+
+    import csv
+    try:
+        rows = list(csv.reader(Path(path).read_text(encoding='utf-8-sig', errors='ignore').splitlines()))
+    except Exception:
+        return {}
+
+    if len(rows) < 2:
+        return {}
+
+    headers, values = rows[0], rows[1]
+
+    # business date from first header cell
+    bd = None
+    if headers and "Business Date" in str(headers[0]):
+        m = re.search(r"Business\s*Date:\s*([0-9]{1,2}/[0-9]{1,2}/[0-9]{4})", str(headers[0]).replace(' ', ' '))
+        if m:
+            bd = to_date(m.group(1))
+    if not bd:
+        bd = _extract_business_date_from_lines([','.join(headers)])
+    if not bd:
+        m2 = re.search(r"_(\d{4}-\d{2}-\d{2})\.csv$", Path(path).name)
+        bd = to_date(m2.group(1)) if m2 else None
+    if not bd:
+        return {}
+
+    def norm(s: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "", str(s).lower())
+
+    def find_idx_contains(required: str, exclude: Tuple[str, ...] = ()) -> Optional[int]:
+        req = norm(required)
+        ex_norm = [norm(x) for x in exclude]
+        for i, h in enumerate(headers):
+            hn = norm(h)
+            if req in hn:
+                if all(ex not in hn for ex in ex_norm):
+                    return i
+        return None
+
+    # ---- Today's activity (Arr/Dep) ----
+    i_arr_res = find_idx_contains("Today's Activity_Arrived With Reservations")
+    i_walk = find_idx_contains("Today's Activity_Walk Ins")
+    i_dep = find_idx_contains("Today's Activity_Checked Out Today")
+
+    arr_res = _to_num(values[i_arr_res]) if i_arr_res is not None else None
+    walk = _to_num(values[i_walk]) if i_walk is not None else None
+    dep = _to_num(values[i_dep]) if i_dep is not None else None
+
+    arr = int((arr_res or 0) + (walk or 0)) if (arr_res is not None or walk is not None) else None
+    dep_i = int(dep) if dep is not None else None
+    net = (arr - dep_i) if (arr is not None and dep_i is not None) else None
+
+    # ---- Occupied rooms ----
+    i_occ_rooms = find_idx_contains("Total Occupied Rooms", exclude=("ptd", "ytd", "last"))
+    occ_rooms = _to_num(values[i_occ_rooms]) if i_occ_rooms is not None else None
+    occ_rooms_i = int(occ_rooms) if occ_rooms is not None else None
+
+    # ---- STR Occupancy % (use STR Occ% of Total Rooms) ----
+    i_str_occ = find_idx_contains("Occupancy Statistics_STR Occ% of Total Rooms", exclude=("ptd", "ytd", "last"))
+    if i_str_occ is None:
+        i_str_occ = find_idx_contains("STR Occ% of Total Rooms", exclude=("ptd", "ytd", "last"))
+    str_occ = _pct(values[i_str_occ]) if i_str_occ is not None else None
+
+    # ---- STR ADR (tracking) ----
+    i_str_adr = find_idx_contains("Occupancy Statistics_STR ADR for Total Revenue Rooms", exclude=("ptd", "ytd", "last"))
+    if i_str_adr is None:
+        i_str_adr = find_idx_contains("STR ADR for Total Revenue Rooms", exclude=("ptd", "ytd", "last"))
+    str_adr = _to_num(values[i_str_adr]) if i_str_adr is not None else None
+
+    # ---- STR RevPAR ----
+    i_str_rev = find_idx_contains("Occupancy Statistics_STR RevPar", exclude=("ptd", "ytd", "last"))
+    if i_str_rev is None:
+        # fallback: any revpar-like column with 'str' but not PTD/YTD/Last
+        for i, h in enumerate(headers):
+            hn = norm(h)
+            if "revpar" in hn and "str" in hn and all(x not in hn for x in ("ptd", "ytd", "last")):
+                i_str_rev = i
+                break
+    str_revpar = _to_num(values[i_str_rev]) if i_str_rev is not None else None
+
+    return {
+        bd: {
+            "Arrivals": arr,
+            "Departures": dep_i,
+            "Net": net,
+            "OccRooms": occ_rooms_i,
+            "OccPct": str_occ,
+            "ADR": str_adr,
+            "RevPAR": str_revpar,
+            "_source": str(Path(path).name),
+        }
+    }
+
+
+
+# =========================
+# STR Weekly STAR parsing (RGI by DOW) — bias guardrail
+# =========================
+
+def find_latest_weekly_star(root: Path) -> Optional[Path]:
+    cands = []
+    try:
+        for pat in STR_WEEKLY_GLOB:
+            cands.extend(root.rglob(pat))
+    except Exception:
+        return None
+    cands = [p for p in cands if p.is_file() and p.suffix.lower() in ('.xlsx', '.xlsm')]
+    if not cands:
+        return None
+    return max(cands, key=lambda p: p.stat().st_mtime)
+
+def _find_header_row(df) -> Optional[Tuple[int, Dict[str, int]]]:
+    day_keys = ['sunday','monday','tuesday','wednesday','thursday','friday','saturday']
+    for ridx in range(min(250, len(df))):
+        row = df.iloc[ridx].astype(str).str.lower().tolist()
+        cols = {}
+        for d in day_keys:
+            for cidx, cell in enumerate(row):
+                if str(cell).strip() == d:
+                    cols[d] = cidx
+                    break
+        if len(cols) >= 5:
+            return ridx, cols
+    return None
+
+def _extract_index_row(df, label: str, col_map: Dict[str, int]) -> Dict[str, Optional[float]]:
+    label_low = label.lower()
+    out = {'Sunday': None, 'Monday': None, 'Tuesday': None, 'Wednesday': None, 'Thursday': None, 'Friday': None, 'Saturday': None}
+    for ridx in range(min(600, len(df))):
+        row = df.iloc[ridx].astype(str).str.lower().tolist()
+        if any(label_low in str(cell) for cell in row):
+            for day_title, key in [('Sunday','sunday'),('Monday','monday'),('Tuesday','tuesday'),('Wednesday','wednesday'),('Thursday','thursday'),('Friday','friday'),('Saturday','saturday')]:
+                cidx = col_map.get(key)
+                if cidx is None or cidx >= df.shape[1]:
+                    continue
+                v = _to_num(df.iloc[ridx, cidx])
+                if v is None:
+                    continue
+                try:
+                    v = float(v)
+                    if v <= 2.0:
+                        v *= 100.0
+                    out[day_title] = v
+                except Exception:
+                    pass
+            return out
+    return out
+
+def load_weekly_star_rgi_bias(root: Path) -> Dict[str, Optional[float]]:
+    p = find_latest_weekly_star(root)
+    if not p:
+        return {}
+    try:
+        xls = pd.ExcelFile(p, engine='openpyxl')
+        sheets = list(xls.sheet_names)
+    except Exception:
+        return {}
+    sname = None
+    for s in sheets:
+        sl = s.lower()
+        if 'summary' in sl and 'comb' in sl and '28' in sl:
+            sname = s
+            break
+    if not sname:
+        for s in sheets:
+            sl = s.lower()
+            if 'summary' in sl and 'comb' in sl:
+                sname = s
+                break
+    if not sname:
+        return {}
+    try:
+        df = pd.read_excel(p, sheet_name=sname, header=None, engine='openpyxl')
+    except Exception:
+        return {}
+    hdr = _find_header_row(df)
+    if not hdr:
+        return {}
+    _, cmap = hdr
+    return _extract_index_row(df, 'Index (RGI)', cmap)
+
+# =========================
+# Lighthouse parsing (LOS1 brand.com member) — forward pressure
+# =========================
+
+def find_latest_lighthouse_los1(root: Path) -> Optional[Path]:
+    lh_dir = root / LIGHTHOUSE_DIRNAME
+    cands = []
+    try:
+        if lh_dir.exists():
+            for pat in LH_LOS1_GLOB:
+                cands.extend(lh_dir.glob(pat))
+        if not cands:
+            for pat in LH_LOS1_GLOB:
+                cands.extend(root.rglob(pat))
+    except Exception:
+        return None
+    cands = [p for p in cands if p.is_file() and p.suffix.lower() in ('.xlsx', '.xlsm')]
+    if not cands:
+        return None
+    return max(cands, key=lambda p: p.stat().st_mtime)
+
+def load_lighthouse_overview_los1(path: Optional[Path]) -> Dict[date, Dict[str, Any]]:
+    if not path or not Path(path).exists():
+        return {}
+    try:
+        df = pd.read_excel(path, sheet_name='Overview', engine='openpyxl')
+    except Exception:
+        try:
+            df = pd.read_excel(path, sheet_name=0, engine='openpyxl')
+        except Exception:
+            return {}
+    df.columns = [str(c).strip() for c in df.columns]
+    def pick(*names):
+        for n in names:
+            for c in df.columns:
+                if str(c).strip().lower() == n.lower():
+                    return c
+        for n in names:
+            nl = n.lower()
+            for c in df.columns:
+                if nl in str(c).lower():
+                    return c
+        return None
+    date_col = pick('Date')
+    own_col = pick('Flex own hotel', 'Flex own')
+    med_col = pick('Median flex compset', 'Median compset', 'Median flex')
+    dem_col = pick('Market demand', 'Demand')
+    if not date_col or not own_col or not med_col:
+        return {}
+    out = {}
+    for _, r in df.iterrows():
+        d = to_date(r.get(date_col))
+        if not d:
+            continue
+        own = _to_num(r.get(own_col))
+        med = _to_num(r.get(med_col))
+        gap = None
+        if own is not None and med is not None:
+            try:
+                gap = float(own) - float(med)
+            except Exception:
+                gap = None
+        dem = _to_num(r.get(dem_col)) if dem_col else None
+        out[d] = {'LH_Gap': float(gap) if gap is not None else None, 'LH_Demand': float(dem) if dem is not None else None}
+    return out
+
+def apply_posture_with_pressure(posture: str, net_rooms: Optional[int], lh_gap: Optional[float], lh_demand: Optional[float], rgi_bias: Optional[float], dow: str) -> str:
+    # Daily Input is primary; only adjust when pressure is material.
+    out = posture
+    try:
+        if lh_gap is not None and lh_gap >= LH_PRESSURE_GAP_CUT and (net_rooms is not None and net_rooms <= NETROOMS_NEG):
+            out = LABEL_RATE_CUT
+    except Exception:
+        pass
+    try:
+        dow2 = (dow or '').strip().lower()
+        is_weekend = dow2 in ('fri','sat')
+        if lh_gap is not None and lh_gap <= LH_PRESSURE_GAP_LIFT and (lh_demand is not None and lh_demand >= 0.25) and (net_rooms is None or net_rooms >= 0):
+            if is_weekend:
+                out = LABEL_RATE_LIFT
+    except Exception:
+        pass
+    try:
+        dow2 = (dow or '').strip().lower()
+        is_weekend = dow2 in ('fri','sat')
+        if out == LABEL_RATE_LIFT and (rgi_bias is not None) and rgi_bias < RGI_TARGET_OK:
+            out = LABEL_HOLD
+        if out == LABEL_RATE_CUT and is_weekend and (rgi_bias is not None) and rgi_bias >= RGI_TARGET_TOP and (net_rooms is None or net_rooms >= 0):
+            out = LABEL_HOLD
+    except Exception:
+        pass
+    return out
+
+# =========================
+# Occupancy Snapshot build (10-day)
+# =========================
+
+def build_occupancy_snapshot(biz_date: date, index_cache: Dict[str, Dict[date, Path]]) -> Tuple[pd.DataFrame, Dict[date, Dict[str, Any]]]:
+    """Build 10-day pickup snapshot using system report CSVs.
+
+    v4 STR enforcement:
+    - For CLOSED stay dates (<= biz_date-1), override snapshot values with Hotel Statistics STR metrics when available:
+        OccRooms, OccPct, ADR (STR), RevPAR (STR)
+    - For open dates (>= biz_date), keep snapshot values.
+
+    Pickup = Arrivals(cur_snapshot, stay_date) - Arrivals(prev_snapshot, stay_date)
+    Arr/Dep/Net use snapshot as primary, but Hotel Statistics overrides for CLOSED days when available.
+    """
+    snap_cur_path = resolve_report("Occupancy Snapshot", biz_date, index_cache)
+    snap_prev_path = resolve_report("Occupancy Snapshot", biz_date - timedelta(days=1), index_cache)
+
+    snap_cur = load_occ_snapshot_csv(snap_cur_path)
+    snap_prev = load_occ_snapshot_csv(snap_prev_path)
+
+    # Build Hotel Stats map for a conservative window: biz_date-14 .. biz_date-1
+    # This ensures STR backfill is available even if the report table includes biz_date-2 etc.
+    stats_map: Dict[date, Dict[str, Any]] = {}
+    for offset in range(1, 15):
+        d = biz_date - timedelta(days=offset)
+        p = resolve_report("Hotel Statistics", d, index_cache)
+        stats_map.update(load_hotel_statistics_csv(p))
+
+    stay_dates = [biz_date - timedelta(days=2), biz_date - timedelta(days=1)] + [biz_date + timedelta(days=i) for i in range(0, 8)]
+    closed_cutoff = biz_date - timedelta(days=1)
+
+    rows = []
+    for sd in stay_dates:
+        # choose preferred snapshot for baseline values
+        if sd <= closed_cutoff:
+            rec = snap_prev.get(sd) or snap_cur.get(sd) or {}
+        else:
+            rec = snap_cur.get(sd) or snap_prev.get(sd) or {}
+
+        occpct = rec.get("OccPct")
+        occrms = rec.get("OccRooms")
+        adr = rec.get("ADR")
+        revpar = rec.get("RevPAR")
+
+        # Arr/Dep/Net from snapshot
+        arr = rec.get("Arrivals")
+        dep = rec.get("Departures")
+        net = rec.get("Net")
+
+        # Backfill CLOSED dates from Hotel Statistics (STR metrics)
+        if sd <= closed_cutoff and sd in stats_map:
+            st = stats_map.get(sd, {})
+            # activity overrides
+            arr = st.get("Arrivals", arr)
+            dep = st.get("Departures", dep)
+            net = st.get("Net", net)
+
+            # STR tracking overrides (only overwrite if present)
+            if st.get("OccRooms") is not None:
+                occrms = st.get("OccRooms")
+            if st.get("OccPct") is not None:
+                occpct = st.get("OccPct")
+            if st.get("ADR") is not None:
+                adr = st.get("ADR")
+            if st.get("RevPAR") is not None:
+                revpar = st.get("RevPAR")
+
+        if net is None and arr is not None and dep is not None:
+            try:
+                net = int(arr - dep)
+            except Exception:
+                net = None
+
+        pickup = None
+        if sd in snap_cur and sd in snap_prev:
+            a1 = snap_cur.get(sd, {}).get("Arrivals")
+            a2 = snap_prev.get(sd, {}).get("Arrivals")
+            if a1 is not None and a2 is not None:
+                try:
+                    pickup = int(a1 - a2)
+                except Exception:
+                    pickup = None
+
+        rows.append({
+            "StayDate": sd,
+            "OccPct": occpct,
+            "OccRooms": occrms,
+            "ADR": adr,
+            "RevPAR": revpar,
+            "Pickup": pickup,
+            "Arr": arr,
+            "Dep": dep,
+            "Net": net,
+        })
+
+    return pd.DataFrame(rows), snap_cur
+
+
+# =========================
+# Market medians (Manual Shop)
+# =========================
+
+def market_medians(manual_df: pd.DataFrame, base_date: date) -> pd.Series:
+    day_df = manual_df.loc[manual_df["Date"] == base_date].copy()
+    if day_df.empty:
+        return pd.Series(dtype=float)
+
+    pat = "\n".join([re.escape(k) for k in PRIMARY_KEYWORDS])
+    primary = day_df[day_df["Hotel"].astype(str).str.contains(pat, case=False, regex=True)]
+    if primary.empty:
+        return pd.Series(dtype=float)
+
+    for c in RATE_COLS:
+        primary[c] = pd.to_numeric(primary[c], errors="coerce")
+
+    return primary[RATE_COLS].median(numeric_only=True)
+
+
+# =========================
+# Winner-set stats + sold-out blanks (from Manual Shop)
+# =========================
+
+def _coerce_rates(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    for c in RATE_COLS:
+        if c not in df.columns:
+            df[c] = np.nan
+        df[c] = pd.to_numeric(df[c], errors='coerce')
+    return df
+
+
+def compute_winner_stats(day_df: pd.DataFrame, top_n: int = WINNER_TOP_N) -> dict:
+    """Identify low-rate 'winners' and compute their medians.
+
+    Key modeling assumption for recovery:
+    - Weekly/Monthly blanks in the manual input are treated as sold-out/unavailable.
+      To avoid biasing targets upward, missing Weekly/Monthly S/D are imputed using
+      that hotel's Nightly S/D before ranking.
+    """
+    if day_df is None or day_df.empty:
+        return {
+            'winners': [],
+            'winner_nightly_s_med': None,
+            'winner_nightly_d_med': None,
+            'weekly_blank_ratio': 0.0,
+            'monthly_blank_ratio': 0.0,
+            'scope_n': 0,
+        }
+
+    df = _coerce_rates(day_df)
+
+    # Exclude our own row if present
+    if 'Hotel' in df.columns:
+        df = df[df['Hotel'].astype(str).str.strip().str.lower() != WSS_NAME.lower()].copy()
+
+    n = int(len(df))
+    w_blank = float(df['Weekly_S'].isna().sum()) / n if (n and 'Weekly_S' in df.columns) else 0.0
+    m_blank = float(df['Monthly_S'].isna().sum()) / n if (n and 'Monthly_S' in df.columns) else 0.0
+
+    # Impute blanks with nightly
+    for s_col, d_col in [('Weekly_S','Weekly_D'), ('Monthly_S','Monthly_D')]:
+        if s_col in df.columns:
+            df.loc[df[s_col].isna(), s_col] = df.loc[df[s_col].isna(), 'Nightly_S']
+        if d_col in df.columns:
+            df.loc[df[d_col].isna(), d_col] = df.loc[df[d_col].isna(), 'Nightly_D']
+
+    df['AvgADR'] = df[RATE_COLS].mean(axis=1, skipna=True)
+    winners_df = df.sort_values('AvgADR', ascending=True).head(int(top_n)).copy()
+
+    def med(col):
+        try:
+            v = float(pd.to_numeric(winners_df[col], errors='coerce').median())
+            return v if not pd.isna(v) else None
+        except Exception:
+            return None
+
+    return {
+        'winners': winners_df['Hotel'].astype(str).tolist() if 'Hotel' in winners_df.columns else [],
+        'winner_nightly_s_med': med('Nightly_S'),
+        'winner_nightly_d_med': med('Nightly_D'),
+        'weekly_blank_ratio': w_blank,
+        'monthly_blank_ratio': m_blank,
+        'scope_n': n,
+    }
+
+
+# =========================
+# Pricing
+# =========================
+
+def compute_posture(net_rooms: Optional[int]) -> str:
+    try:
+        if net_rooms is not None and not pd.isna(net_rooms) and float(net_rooms) <= NETROOMS_NEG:
+            return LABEL_RATE_CUT
+    except Exception:
+        pass
+    return LABEL_HOLD
+
+
+def _get_row_for_date(df: pd.DataFrame, d: date) -> pd.Series:
+    r = df.loc[df["Date"] == d]
+    if r.empty:
+        r = df.tail(1)
+    return r.iloc[0]
+
+
+def build_pricing_grid(
+    wss_df: pd.DataFrame,
+    ops_df: pd.DataFrame,
+    base_date: date,
+    market_med: pd.Series,
+    occ_dict: Dict[date, Dict[str, Any]],
+    days: int = 7,
+    lh_map: Optional[Dict[date, Dict[str, Any]]] = None,
+    rgi_bias_map: Optional[Dict[str, Optional[float]]] = None,
+    winner_stats: Optional[dict] = None,
+) -> pd.DataFrame:
+    targets = {}
+    # Nightly targets remain indexed vs market; weekly/monthly are shaped by recovery rules.
+    for c in RATE_COLS:
+        if c.startswith('Nightly_'):
+            targets[c] = float(market_med[c]) * TARGET_INDEX_MID if (c in market_med and not pd.isna(market_med[c])) else float('nan')
+        else:
+            targets[c] = float('nan')
+
+    rows = []
+    for i in range(days):
+        d = base_date + timedelta(days=i)
+        rec = occ_dict.get(d, {}) if isinstance(occ_dict, dict) else {}
+
+        arr = rec.get("Arrivals")
+        dep = rec.get("Departures")
+        net = rec.get("Net")
+
+        # fallback to OPS sheet
+        if net is None and ops_df is not None:
+            a2, d2, n2 = ops_vals(ops_df, d)
+            arr = arr if arr is not None else a2
+            dep = dep if dep is not None else d2
+            net = n2
+
+        if net is None and arr is not None and dep is not None:
+            try:
+                net = int(arr - dep)
+            except Exception:
+                net = None
+
+        # Baseline posture from daily input (Net rooms)
+        posture = compute_posture(net)
+        lh_gap = lh_demand = None
+        if lh_map and isinstance(lh_map, dict):
+            rec = lh_map.get(d)
+            if rec:
+                lh_gap = rec.get('LH_Gap')
+                lh_demand = rec.get('LH_Demand')
+        rgi_bias = None
+        if rgi_bias_map and isinstance(rgi_bias_map, dict):
+            rgi_bias = rgi_bias_map.get(d.strftime('%A'))
+        posture = apply_posture_with_pressure(posture, net, lh_gap, lh_demand, rgi_bias, d.strftime('%a'))
+        w = _get_row_for_date(wss_df, d)
+        base = {c: float(w.get(c, 0) or 0) for c in RATE_COLS}
+
+        premium_d = max(0.0, base["Nightly_D"] - base["Nightly_S"])
+
+        nudge = NUDGE_HOLD
+        if posture == LABEL_RATE_CUT:
+            nudge = NUDGE_CUT
+        elif posture == LABEL_RATE_LIFT:
+            nudge = NUDGE_LIFT
+
+        rec_ns = max(0.0, base["Nightly_S"] + nudge)
+        rec_nd = max(0.0, rec_ns + premium_d)
+        rec_ws = max(0.0, base["Weekly_S"] + (nudge * 0.5))
+        rec_wd = max(0.0, rec_ws + premium_d)
+        rec_ms = max(0.0, base["Monthly_S"] + (nudge * 0.25))
+        rec_md = max(0.0, rec_ms + premium_d)
+
+        def clip(val: float, tgt: float, mode: str) -> float:
+            if math.isnan(tgt):
+                return val
+            if mode == LABEL_RATE_CUT:
+                return min(val, tgt)
+            if mode == LABEL_HOLD:
+                return (val + tgt) / 2.0 if val > tgt else val
+            return min(val, tgt + 1.0)
+
+        # --- Aggressive vs winners on soft dates ---
+        so_week = so_month = 0.0
+        win_med = None
+        try:
+            if winner_stats and isinstance(winner_stats, dict):
+                so_week = float(winner_stats.get('weekly_blank_ratio') or 0.0)
+                so_month = float(winner_stats.get('monthly_blank_ratio') or 0.0)
+                win_med = winner_stats.get('winner_nightly_s_med')
+        except Exception:
+            pass
+
+        aggressive = False
+        try:
+            aggressive = (net is not None and float(net) <= NETROOMS_NEG) or (so_week >= SOLDOUT_RATIO_TRIGGER) or (so_month >= SOLDOUT_RATIO_TRIGGER)
+        except Exception:
+            aggressive = False
+
+        # Nightly target: market index, but on aggressive dates cap to ~2% under winner nightly median
+        day_tgt_ns = targets["Nightly_S"]
+        if aggressive and win_med is not None:
+            try:
+                win_tgt = float(win_med) * AGGRESSIVE_WINNER_UNDERCUT
+                if math.isnan(day_tgt_ns):
+                    day_tgt_ns = win_tgt
+                else:
+                    day_tgt_ns = min(day_tgt_ns, win_tgt)
+            except Exception:
+                pass
+
+        rec_ns = clip(rec_ns, day_tgt_ns, posture)
+        rec_nd = max(rec_ns + premium_d, clip(rec_nd, (day_tgt_ns + premium_d) if not math.isnan(day_tgt_ns) else float('nan'), posture))
+
+        # Weekly anchored to nightly (recovery lane)
+        rec_ws = min(rec_ws, rec_ns * WEEKLY_TO_NIGHTLY_MULT)
+        rec_wd = max(rec_ws + premium_d, rec_ws)
+
+        # Monthly within 1–3% over nightly (recovery lane)
+        try:
+            m_min = rec_ns * MONTHLY_TO_NIGHTLY_MIN
+            m_max = rec_ns * MONTHLY_TO_NIGHTLY_MAX
+            rec_ms = min(rec_ms, m_max)
+            rec_ms = max(rec_ms, m_min)
+        except Exception:
+            pass
+        rec_md = max(rec_ms + premium_d, rec_ms)
+
+        # Monthly floor: disabled during aggressive recovery
+        floor_pct = MONTHLY_FLOOR_PCT_AGG if aggressive else MONTHLY_FLOOR_PCT
+        weekly_adr = (rec_ws + rec_wd) / 2.0
+        monthly_floor = weekly_adr * (1.0 + floor_pct)
+        rec_ms = max(rec_ms, monthly_floor)
+        rec_md = max(rec_md, monthly_floor + premium_d)
+
+        rows.append({
+            "Day": d.strftime("%a"),
+            "Date": d,
+            "Nightly_S": rec_ns,
+            "Nightly_D": rec_nd,
+            "Weekly_S": rec_ws,
+            "Weekly_D": rec_wd,
+            "Monthly_S": rec_ms,
+            "Monthly_D": rec_md,
+            "Aggressive": aggressive,
+            "Posture": posture,
+            "Arr": arr,
+            "Dep": dep,
+            "Net": net,
+        })
+
+    return pd.DataFrame(rows)
+
+
+# =========================
+# Comp ranking (heatmap)
+# =========================
+
+def comp_avgadr(df: pd.DataFrame) -> pd.Series:
+    for c in RATE_COLS:
+        if c not in df.columns:
+            df[c] = np.nan
+    return df[RATE_COLS].apply(pd.to_numeric, errors="coerce").mean(axis=1)
+
+
+def compute_comp_ranking(manual_df: pd.DataFrame, base_date: date, wss_baseline_adr: float) -> pd.DataFrame:
+    day_df = manual_df.loc[manual_df["Date"] == base_date].copy()
+    if day_df.empty:
+        d2 = max(manual_df["Date"].dropna())
+        day_df = manual_df.loc[manual_df["Date"] == d2].copy()
+
+    day_df["AvgADR"] = comp_avgadr(day_df)
+    day_df["Delta_vs_WSS"] = day_df["AvgADR"] - wss_baseline_adr
+    day_df["Index"] = (wss_baseline_adr / day_df["AvgADR"]) * 100.0
+
+    out = day_df[["Hotel", "AvgADR", "Delta_vs_WSS", "Index"]].copy()
+    out = out.sort_values("AvgADR", ascending=True).reset_index(drop=True)
+    out.insert(0, "Rank", np.arange(1, len(out) + 1))
+    return out
+
+
+def primary_es_median_index(comp_rank: pd.DataFrame, wss_baseline_adr: float) -> float:
+    es = comp_rank[comp_rank["Hotel"].astype(str).str.startswith("ESA")]
+    if es.empty:
+        return float("nan")
+    med = float(es["AvgADR"].median())
+    return (wss_baseline_adr / med) * 100.0
+
+
+# =========================
+# Trailing ADR (calendar window)
+# =========================
+
+def load_trailing(history_dir: Path, base_date: date, window: int = TRAILING_DAYS):
+    dates = [base_date - timedelta(days=(window - 1 - i)) for i in range(window)]
+    files = glob.glob(str(history_dir / "manual_????-??-??.xlsx"))
+
+    file_by_date: Dict[date, str] = {}
+    for f in files:
+        bn = os.path.basename(f)
+        m = re.match(r"manual_(\d{4}-\d{2}-\d{2})\.xlsx", bn)
+        if not m:
+            continue
+        try:
+            d = datetime.strptime(m.group(1), "%Y-%m-%d").date()
+        except Exception:
+            continue
+        if d <= base_date:
+            file_by_date[d] = f
+
+    hotel_map: Dict[str, Dict[date, float]] = {}
+    wss_map: Dict[date, float] = {}
+
+    for d in dates:
+        f = file_by_date.get(d)
+        if not f:
+            continue
+        try:
+            xl = pd.ExcelFile(f, engine="openpyxl")
+            if MANUAL_SHEET in xl.sheet_names:
+                df = pd.read_excel(xl, MANUAL_SHEET)
+                df.columns = [str(c).strip() for c in df.columns]
+                if "Date" in df.columns:
+                    df["Date"] = df["Date"].apply(to_date)
+
+                dd = df.copy()
+                dd["AvgADR"] = comp_avgadr(dd)
+
+                for _, r in dd.iterrows():
+                    h = str(r.get("Hotel", "")).strip()
+                    if not h:
+                        continue
+                    hotel_map.setdefault(h, {})[d] = float(r["AvgADR"]) if not pd.isna(r["AvgADR"]) else np.nan
+
+            if WSS_SHEET in xl.sheet_names:
+                wr = pd.read_excel(xl, WSS_SHEET)
+                wr.columns = [str(c).strip() for c in wr.columns]
+                if "Date" in wr.columns:
+                    wr["Date"] = wr["Date"].apply(to_date)
+
+                rr = wr.loc[wr["Date"] == d]
+                if rr.empty:
+                    rr = wr.tail(1)
+                row = rr.iloc[0]
+
+                vals = pd.to_numeric(pd.Series([row.get(c, np.nan) for c in RATE_COLS]), errors="coerce")
+                wss_map[d] = float(vals.mean()) if len(vals) else np.nan
+        except Exception:
+            continue
+
+    if not hotel_map:
+        return pd.DataFrame(), pd.Series(dtype=float), dates
+
+    hotels = sorted(hotel_map.keys())
+    tbl = pd.DataFrame(index=hotels, columns=dates, dtype=float)
+    for h in hotels:
+        for d in dates:
+            tbl.loc[h, d] = hotel_map.get(h, {}).get(d, np.nan)
+
+    wss_series = pd.Series({d: wss_map.get(d, np.nan) for d in dates})
+    return tbl, wss_series, dates
+
+
+# =========================
+# Executive narrative paragraph
+# =========================
+
+def _fmt_money(x: Optional[float]) -> str:
+    try:
+        return f"${float(x):.2f}"
+    except Exception:
+        return ""
+
+
+def _fmt_pct(x: Optional[float]) -> str:
+    try:
+        return f"{float(x) * 100:.1f}%"
+    except Exception:
+        return ""
+
+
+def build_exec_paragraph(
+    base_date: date,
+    idx_med: float,
+    trend: str,
+    occsnap_df: pd.DataFrame,
+    pricing_df: pd.DataFrame,
+) -> str:
+    """Plain-English executive paragraph aimed at non-analyst readers.
+
+    Uses only information produced inside this run:
+    - market trend flag (trend)
+    - WSS relative position vs ESA comps (idx_med)
+    - yesterday's STR backfilled actuals from occsnap_df
+    - upcoming 7-day net rooms posture indicators from pricing_df
+    """
+
+    # Yesterday actuals (closed day): base_date - 1
+    yday = base_date - timedelta(days=1)
+    y = occsnap_df.loc[occsnap_df["StayDate"] == yday]
+
+    y_occ = y["OccPct"].iloc[0] if not y.empty else None
+    y_rms = y["OccRooms"].iloc[0] if not y.empty else None
+    y_adr = y["ADR"].iloc[0] if not y.empty else None
+    y_rev = y["RevPAR"].iloc[0] if not y.empty else None
+
+    # Forward demand signal: count days with net <= threshold and posture
+    cut_days = int((pricing_df["Posture"] == LABEL_RATE_CUT).sum()) if pricing_df is not None and not pricing_df.empty else 0
+    net_min = None
+    try:
+        net_min = float(pd.to_numeric(pricing_df["Net"], errors="coerce").min()) if pricing_df is not None and not pricing_df.empty else None
+    except Exception:
+        net_min = None
+
+    # Position sentence
+    if math.isnan(idx_med):
+        pos_sentence = "Competitive position versus the primary extended-stay set could not be calculated from today’s comp inputs."
+    elif idx_med > 100:
+        pos_sentence = f"Rates are positioned above the primary extended-stay competitors (median index {idx_med:.1f}%), which supports revenue but increases risk if competitors undercut."
+    else:
+        pos_sentence = f"Rates are positioned below the primary extended-stay competitors (median index {idx_med:.1f}%), which can support share but may leave revenue on the table."
+
+    # Yesterday performance sentence
+    perf_bits = []
+    if y_rms is not None and not (isinstance(y_rms, float) and np.isnan(y_rms)):
+        perf_bits.append(f"{int(y_rms)} rooms")
+    if y_occ is not None and not (isinstance(y_occ, float) and np.isnan(y_occ)):
+        perf_bits.append(_fmt_pct(y_occ) + " occupancy")
+    if y_adr is not None and not (isinstance(y_adr, float) and np.isnan(y_adr)):
+        perf_bits.append(_fmt_money(y_adr) + " STR ADR")
+    if y_rev is not None and not (isinstance(y_rev, float) and np.isnan(y_rev)):
+        perf_bits.append(_fmt_money(y_rev) + " STR RevPAR")
+
+    if perf_bits:
+        y_sentence = f"Final STR-reported results for yesterday ({yday.strftime('%b %d')}) closed at " + ", ".join(perf_bits) + "."
+    else:
+        y_sentence = f"Final STR-reported results for yesterday ({yday.strftime('%b %d')}) were not available in the system reports at run time."
+
+    # Action sentence based on forward softness signal
+    if cut_days >= 3 or (net_min is not None and net_min <= NETROOMS_NEG):
+        act_sentence = "Forward demand softens on multiple upcoming dates, so the recommended approach is targeted adjustments on the weakest nights while protecting rates on stronger nights."
+    else:
+        act_sentence = "Forward demand appears stable across the next week; maintain the current rate lane and respond only where competitors materially undercut."
+
+    # Trend sentence (pre-built)
+    trend_sentence = trend if trend else "Market conditions are generally stable relative to the primary extended-stay set."
+
+    # Final paragraph
+    paragraph = (
+        f"As of {base_date.strftime('%b %d, %Y')}, {trend_sentence} "
+        f"{pos_sentence} "
+        f"{y_sentence} "
+        f"{act_sentence}"
+    )
+
+    return paragraph
+
+
+# =========================
+# PDF helpers
+# =========================
+
+def money(x) -> str:
+    try:
+        return f"${float(x):.2f}"
+    except Exception:
+        return ""
+
+
+def heat_color(delta: float) -> colors.Color:
+    try:
+        d = float(delta)
+    except Exception:
+        return colors.white
+    d = max(-15.0, min(15.0, d))
+    if d < 0:
+        t = abs(d) / 15.0
+        return colors.Color(1.0, 1.0 - 0.55 * t, 1.0 - 0.55 * t)
+    if d > 0:
+        t = d / 15.0
+        return colors.Color(1.0 - 0.55 * t, 1.0, 1.0 - 0.55 * t)
+    return colors.whitesmoke
+
+
+def posture_bg(p: str) -> colors.Color:
+    if p == LABEL_RATE_CUT:
+        return colors.HexColor("#f8d7da")
+    if p == LABEL_RATE_LIFT:
+        return colors.HexColor("#d1e7dd")
+    return colors.HexColor("#fff3cd")
+
+
+# =========================
+# PDF build
+# =========================
+
+def build_pdf(
+    out_path: Path,
+    base_date: date,
+    comp_rank: pd.DataFrame,
+    pricing: pd.DataFrame,
+    occsnap: pd.DataFrame,
+    trailing: pd.DataFrame,
+    wss_trailing: pd.Series,
+    trailing_dates,
+    exec_paragraph: str,
+    wss_baseline_adr: float,
+):
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(name="TitleRS", fontName=FONT_BOLD, fontSize=15.5, leading=18, spaceAfter=6))
+    styles.add(ParagraphStyle(name="H2RS", fontName=FONT_BOLD, fontSize=10.8, leading=13, spaceBefore=6, spaceAfter=4, textColor=colors.HexColor("#1f4e79")))
+    styles.add(ParagraphStyle(name="BodyRS", fontName=FONT_REG, fontSize=9.3, leading=12))
+
+    doc = SimpleDocTemplate(str(out_path), pagesize=letter, leftMargin=40, rightMargin=40, topMargin=40, bottomMargin=40)
+    story = []
+
+    # PAGE 1
+    story.append(Paragraph(f"{WSS_NAME} {SYM_EMDASH} Executive Summary (Average ADR) {SYM_EMDASH} {RECOVERY_MODE_LABEL}", styles["TitleRS"]))
+    story.append(Paragraph(f"Today: {base_date.strftime('%b %d, %Y')} Target index 90{SYM_ENDASH}95 vs primary ES comps.", styles["BodyRS"]))
+    story.append(Spacer(1, 6))
+
+    story.append(Paragraph(f"Market Diagnosis {SYM_EMDASH} {base_date.strftime('%b %d, %Y')}", styles["H2RS"]))
+    # One-paragraph narrative
+    story.append(Paragraph(exec_paragraph, styles["BodyRS"]))
+    story.append(Spacer(1, 8))
+
+    # Comp Heatmap
+    story.append(Paragraph("Comp Set Ranking — Average ADR (Heatmap)", styles["H2RS"]))
+    disp = comp_rank.copy()
+    wss_row = pd.DataFrame([{ "Rank": "", "Hotel": WSS_NAME, "AvgADR": wss_baseline_adr, "Delta_vs_WSS": 0.0, "Index": 100.0 }])
+    disp = pd.concat([disp, wss_row], ignore_index=True)
+    disp = disp.sort_values("AvgADR", ascending=True).reset_index(drop=True)
+    disp.insert(0, "Rank2", np.arange(1, len(disp) + 1))
+
+    headers = ["Rank", "Hotel", "Avg ADR", f"{SYM_DELTA} vs WSS", "Index"]
+    data = [headers]
+    deltas = []
+    for _, r in disp.iterrows():
+        hotel = str(r["Hotel"])
+        rank = "" if hotel == WSS_NAME else int(r["Rank2"])
+        deltas.append(float(r.get("Delta_vs_WSS", 0.0)) if hotel != WSS_NAME else 0.0)
+        data.append([rank, hotel, money(r["AvgADR"]), f"{float(r['Delta_vs_WSS']):+.2f}", f"{float(r['Index']):.1f}%"])
+
+    t = Table(data, colWidths=[35, 250, 70, 70, 60])
+    style = [
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f4e79")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), FONT_BOLD),
+        ("FONTSIZE", (0, 0), (-1, 0), 9),
+        ("ALIGN", (0, 0), (-1, 0), "CENTER"),
+        ("GRID", (0, 0), (-1, -1), 0.25, colors.lightgrey),
+        ("FONTNAME", (0, 1), (-1, -1), FONT_REG),
+        ("FONTSIZE", (0, 1), (-1, -1), 8.5),
+        ("ALIGN", (2, 1), (-1, -1), "RIGHT"),
+        ("ALIGN", (1, 1), (1, -1), "LEFT"),
+    ]
+
+    for i in range(1, len(data)):
+        hotel = data[i][1]
+        if hotel == WSS_NAME:
+            style.append(("BACKGROUND", (0, i), (-1, i), colors.HexColor("#e7eef7")))
+            style.append(("FONTNAME", (0, i), (-1, i), FONT_BOLD))
+        else:
+            style.append(("BACKGROUND", (0, i), (-1, i), heat_color(deltas[i - 1])))
+
+    t.setStyle(TableStyle(style))
+    story.append(t)
+    story.append(Spacer(1, 10))
+
+    # 7-day pricing
+    story.append(Paragraph("Recommended Pricing — 7 Day Outlook", styles["H2RS"]))
+    headers = ["Day", "Date", "Nightly_S", "Nightly_D", "Weekly_S", "Weekly_D", "Monthly_S", "Monthly_D", "Posture", "Arr", "Dep", "Net"]
+    data = [headers]
+
+    def is_blank(v):
+        return v is None or (isinstance(v, float) and np.isnan(v))
+
+    for _, r in pricing.iterrows():
+        arr_s = "" if is_blank(r.get("Arr")) else str(int(r.get("Arr")))
+        dep_s = "" if is_blank(r.get("Dep")) else str(int(r.get("Dep")))
+        net_v = r.get("Net")
+        net_s = "" if is_blank(net_v) else f"{int(net_v):+d}"
+        data.append([
+            r["Day"],
+            r["Date"].strftime("%m/%d"),
+            f"{r['Nightly_S']:.2f}",
+            f"{r['Nightly_D']:.2f}",
+            f"{r['Weekly_S']:.2f}",
+            f"{r['Weekly_D']:.2f}",
+            f"{r['Monthly_S']:.2f}",
+            f"{r['Monthly_D']:.2f}",
+            r["Posture"],
+            arr_s,
+            dep_s,
+            net_s,
+        ])
+
+    col_widths = [32, 42, 55, 55, 55, 55, 55, 55, 55, 24, 24, 25]
+    t2 = Table(data, colWidths=col_widths)
+    style2 = [
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f4e79")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), FONT_BOLD),
+        ("FONTSIZE", (0, 0), (-1, 0), 8.8),
+        ("GRID", (0, 0), (-1, -1), 0.25, colors.lightgrey),
+        ("FONTNAME", (0, 1), (-1, -1), FONT_REG),
+        ("FONTSIZE", (0, 1), (-1, -1), 8.0),
+        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.whitesmoke, colors.white]),
+    ]
+    for i in range(1, len(data)):
+        style2.append(("BACKGROUND", (8, i), (8, i), posture_bg(data[i][8])))
+    t2.setStyle(TableStyle(style2))
+    story.append(t2)
+
+    # PAGE 2
+    story.append(PageBreak())
+    story.append(Paragraph("10-Day Pickup Snapshot (Occ% / STR ADR / STR RevPAR / Booking Pickup + Arrivals/Departures)", styles["H2RS"]))
+
+    headers = ["Stay", "Occ%", "Occ Rms", "STR ADR", "STR RevPAR", "Pickup", "Arr", "Dep", "Net"]
+    data = [headers]
+
+    for _, r in occsnap.iterrows():
+        d = r["StayDate"]
+        occ = r.get("OccPct")
+        occ_s = "" if is_blank(occ) else f"{occ * 100:.2f}%"
+        orms = r.get("OccRooms")
+        orms_s = "" if is_blank(orms) else str(int(orms))
+        adr = r.get("ADR")
+        adr_s = "" if is_blank(adr) else money(adr)
+        rev = r.get("RevPAR")
+        rev_s = "" if is_blank(rev) else money(rev)
+        pu = r.get("Pickup")
+        pu_s = "" if is_blank(pu) else f"{int(pu):+d}"
+        arr = r.get("Arr")
+        dep = r.get("Dep")
+        net = r.get("Net")
+        arr_s = "" if is_blank(arr) else str(int(arr))
+        dep_s = "" if is_blank(dep) else str(int(dep))
+        net_s = "" if is_blank(net) else f"{int(net):+d}"
+        data.append([d.strftime("%Y-%m-%d"), occ_s, orms_s, adr_s, rev_s, pu_s, arr_s, dep_s, net_s])
+
+    t3 = Table(data, colWidths=[85, 55, 55, 60, 60, 55, 35, 35, 35])
+    t3.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f4e79")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), FONT_BOLD),
+        ("FONTSIZE", (0, 0), (-1, 0), 9),
+        ("GRID", (0, 0), (-1, -1), 0.25, colors.lightgrey),
+        ("FONTNAME", (0, 1), (-1, -1), FONT_REG),
+        ("FONTSIZE", (0, 1), (-1, -1), 8.1),
+        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.whitesmoke, colors.white]),
+        ("BACKGROUND", (0, 1), (-1, 2), colors.HexColor("#eef2f7")),
+    ]))
+    story.append(t3)
+
+    # Trailing ADR table
+    story.append(Spacer(1, 10))
+    story.append(Paragraph(f"Trailing Average ADR — All Locations ({TRAILING_DAYS}-day, index shading + daily arrow)", styles["H2RS"]))
+
+    if trailing is None or trailing.empty or not trailing_dates:
+        story.append(Paragraph("Trailing ADR table unavailable (no archived daily inputs found in history).", styles["BodyRS"]))
+    else:
+        date_cols = [d.strftime("%m/%d") for d in trailing_dates]
+        headers = ["Hotel"] + date_cols + [f"{SYM_DELTA} Today"]
+        data = [headers]
+
+        d_last = trailing_dates[-1]
+        d_prev = trailing_dates[-2] if len(trailing_dates) >= 2 else None
+
+        for hotel in trailing.index:
+            row = [hotel]
+            for d in trailing_dates:
+                v = trailing.loc[hotel, d]
+                row.append(money(v) if not pd.isna(v) else "")
+
+            arrow = ""
+            if d_prev is not None:
+                v1 = trailing.loc[hotel, d_prev]
+                v2 = trailing.loc[hotel, d_last]
+                try:
+                    if pd.isna(v1) or pd.isna(v2):
+                        arrow = ""
+                    elif float(v2) > float(v1) + 0.10:
+                        arrow = ARROW_UP
+                    elif float(v2) < float(v1) - 0.10:
+                        arrow = ARROW_DOWN
+                    else:
+                        arrow = ARROW_RIGHT
+                except Exception:
+                    arrow = ""
+
+            row.append(arrow)
+            data.append(row)
+
+        hotel_w = 180
+        arrow_w = 55
+        usable = 612 - 80
+        date_w = max(32, int((usable - hotel_w - arrow_w) / len(trailing_dates)))
+        col_widths = [hotel_w] + [date_w] * len(trailing_dates) + [arrow_w]
+
+        t4 = Table(data, colWidths=col_widths)
+        style4 = [
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f4e79")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), FONT_BOLD),
+            ("FONTSIZE", (0, 0), (-1, 0), 8.6),
+            ("GRID", (0, 0), (-1, -1), 0.25, colors.lightgrey),
+            ("FONTNAME", (0, 1), (-1, -1), FONT_REG),
+            ("FONTSIZE", (0, 1), (-1, -1), 7.6),
+            ("ALIGN", (1, 0), (-2, -1), "RIGHT"),
+            ("ALIGN", (0, 0), (0, -1), "LEFT"),
+            ("ALIGN", (-1, 0), (-1, -1), "CENTER"),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.whitesmoke, colors.white]),
+        ]
+
+        if wss_trailing is not None and len(wss_trailing) == len(trailing_dates):
+            for ridx in range(1, len(data)):
+                hotel = data[ridx][0]
+                for cidx, d in enumerate(trailing_dates, start=1):
+                    v = trailing.loc[hotel, d]
+                    wv = wss_trailing.get(d, np.nan)
+                    if pd.isna(v) or pd.isna(wv):
+                        continue
+                    style4.append(("BACKGROUND", (cidx, ridx), (cidx, ridx), heat_color(float(v) - float(wv))))
+
+        arrow_col = len(headers) - 1
+        for ridx in range(1, len(data)):
+            arrow = data[ridx][arrow_col]
+            if arrow == ARROW_UP:
+                style4.append(("BACKGROUND", (arrow_col, ridx), (arrow_col, ridx), colors.HexColor("#d1e7dd")))
+                style4.append(("TEXTCOLOR", (arrow_col, ridx), (arrow_col, ridx), colors.HexColor("#1e7e34")))
+                style4.append(("FONTNAME", (arrow_col, ridx), (arrow_col, ridx), FONT_BOLD))
+            elif arrow == ARROW_DOWN:
+                style4.append(("BACKGROUND", (arrow_col, ridx), (arrow_col, ridx), colors.HexColor("#f8d7da")))
+                style4.append(("TEXTCOLOR", (arrow_col, ridx), (arrow_col, ridx), colors.HexColor("#c82333")))
+                style4.append(("FONTNAME", (arrow_col, ridx), (arrow_col, ridx), FONT_BOLD))
+            elif arrow == ARROW_RIGHT:
+                style4.append(("BACKGROUND", (arrow_col, ridx), (arrow_col, ridx), colors.HexColor("#fff3cd")))
+                style4.append(("TEXTCOLOR", (arrow_col, ridx), (arrow_col, ridx), colors.HexColor("#6c757d")))
+
+        t4.setStyle(TableStyle(style4))
+        story.append(t4)
+
+    doc.build(story)
+
+
+# =========================
+# Lock-safe output
+# =========================
+
+def safe_pdf_path(base_path: Path) -> Path:
+    if not base_path.exists():
+        return base_path
+    i = 2
+    while True:
+        cand = base_path.with_name(base_path.stem + f"_v{i}" + base_path.suffix)
+        if not cand.exists():
+            return cand
+        i += 1
+
+
+# =========================
+# MAIN
+# =========================
+
+def main():
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    manual, wss, ops = load_workbook(INPUT_FILE)
+    base_date = find_base_date(manual, wss)
+
+    idx_cache: Dict[str, Dict[date, Path]] = {}
+
+    wss_baseline_adr = wss_advertised_avg_adr(wss, base_date)
+    market_med = market_medians(manual, base_date)
+    day_df = manual.loc[manual["Date"] == base_date].copy() if ("Date" in manual.columns) else manual.copy()
+    winner_stats = compute_winner_stats(day_df, top_n=WINNER_TOP_N)
+
+    occsnap_df, occ_dict = build_occupancy_snapshot(base_date, idx_cache)
+    lh_path = find_latest_lighthouse_los1(ROOT)
+    lh_map = load_lighthouse_overview_los1(lh_path)
+    rgi_bias_map = load_weekly_star_rgi_bias(ROOT)
+    pricing = build_pricing_grid(wss, ops, base_date, market_med, occ_dict, days=7, lh_map=lh_map, rgi_bias_map=rgi_bias_map, winner_stats=winner_stats)
+
+    comp_rank = compute_comp_ranking(manual, base_date, wss_baseline_adr)
+
+    trailing_tbl, wss_trailing, trailing_dates = load_trailing(HISTORY_DIR, base_date, window=TRAILING_DAYS)
+
+    # Trend flag: ESA median movement (based on comp inputs vs prior day in trailing)
+    trend = ""
+    try:
+        es_today = comp_rank[comp_rank["Hotel"].astype(str).str.startswith("ESA")]
+        today_med = float(es_today["AvgADR"].median()) if not es_today.empty else float("nan")
+        if trailing_dates and len(trailing_dates) >= 2:
+            d_prev = trailing_dates[-2]
+            es_hotels = [h for h in trailing_tbl.index if str(h).startswith("ESA")]
+            y_med = float(pd.to_numeric(trailing_tbl.loc[es_hotels, d_prev], errors="coerce").median()) if es_hotels else float("nan")
+            if not (math.isnan(today_med) or math.isnan(y_med)):
+                if today_med < y_med - 0.25:
+                    trend = "Market softening underneath (primary ES comps trending down)."
+                elif today_med > y_med + 0.25:
+                    trend = "Market firming (primary ES comps trending up)."
+                else:
+                    trend = "Market stable (primary ES comps flat)."
+    except Exception:
+        trend = ""
+
+    idx_med = primary_es_median_index(comp_rank, wss_baseline_adr)
+
+    exec_paragraph = build_exec_paragraph(
+        base_date=base_date,
+        idx_med=idx_med,
+        trend=trend,
+        occsnap_df=occsnap_df,
+        pricing_df=pricing,
+    )
+    try:
+        gaps = []
+        for i in range(0,7):
+            dd = base_date + timedelta(days=i)
+            rec = lh_map.get(dd) if isinstance(lh_map, dict) else None
+            if rec and rec.get('LH_Gap') is not None:
+                gaps.append(float(rec.get('LH_Gap')))
+        if gaps:
+            avg_gap = sum(gaps)/len(gaps)
+            exec_paragraph = exec_paragraph + f" Brand.com member LOS1 forward pressure averages ${avg_gap:+.1f} vs compset median over the next 7 days."
+    except Exception:
+        pass
+
+
+    base_pdf = OUTPUT_DIR / f"executive_final_option1_{base_date.isoformat()}.pdf"
+    out_pdf = base_pdf
+
+    try:
+        build_pdf(out_pdf, base_date, comp_rank, pricing, occsnap_df, trailing_tbl, wss_trailing, trailing_dates, exec_paragraph, wss_baseline_adr)
+    except PermissionError:
+        out_pdf = safe_pdf_path(base_pdf)
+        build_pdf(out_pdf, base_date, comp_rank, pricing, occsnap_df, trailing_tbl, wss_trailing, trailing_dates, exec_paragraph, wss_baseline_adr)
+
+    print(f"[ok] PDF saved: {out_pdf}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        print("ERROR:", e)
+        traceback.print_exc()
